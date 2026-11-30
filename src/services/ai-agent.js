@@ -994,10 +994,12 @@ const readErrorCode = async (response) => {
     }
 };
 
-// The refusals of a run: the answers to a confirmation by their code, and the
-// 404 of an agent that serves no runs, from the conversation not found.
+// The refusals of a run: the answers to a confirmation, a model no longer
+// offered and the turns of the user at their limit by their code, and the 404
+// of an agent that serves no runs, from the conversation not found.
 const runRefusal = (status, code) => {
-    if (code === 'invalid_edited_arguments' || code === 'model_unknown') return [code, RUN_HTTP_CODE_MESSAGES[code]];
+    if (code === 'invalid_edited_arguments' || code === 'model_unknown' || code === 'too_many_user_requests')
+        return [code, RUN_HTTP_CODE_MESSAGES[code]];
     if (Object.hasOwn(RUN_HTTP_CODE_MESSAGES, code)) return ['http_error', RUN_HTTP_CODE_MESSAGES[code]];
     if (status === 404 && code !== 'conversation_not_found') return ['agent_outdated', AGENT_OUTDATED_MESSAGE];
     return undefined;

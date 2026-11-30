@@ -81,6 +81,14 @@ describe('AI agent models client', () => {
             message: 'This model is no longer available: the default model is selected. Send your message again.',
         });
     });
+    it("explains a run refused at the limit of the user's turns by its code", async () => {
+        fetchMock.mockResolvedValueOnce(Response.json({error: {code: 'too_many_user_requests', message: 'raw'}}, {status: 429}));
+        await expect(client.run(GOLDEN_THREAD, {prompt: 'hi', promptId: 'u-1'}, {onEvent: () => {}})).rejects.toMatchObject({
+            code: 'too_many_user_requests',
+            status: 429,
+            message: 'Your other conversations already run as many turns as the agent allows: wait for one to end, then try again.',
+        });
+    });
     it('reads the model of a turn on its last answer of the history', async () => {
         const page = (extra) => ({
             messages: [

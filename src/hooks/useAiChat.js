@@ -589,7 +589,10 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                 if (current()) {
                     const stopped =
                         operation.controller.signal.aborted || error?.name === 'AbortError';
-                    failed = !stopped;
+                    // A refusal of the turns of the user at their limit is no
+                    // failure: the message is queued again, or the action still
+                    // waits.
+                    failed = !stopped && error?.code !== 'too_many_user_requests';
                     const failedKey = operation.key;
                     setState((previous) =>
                         changeThread(
@@ -645,12 +648,12 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // Show the conversation key: the ones left are dropped, but those running
     // an operation, waiting on a call, holding a message queued or a turn
     // that ended out of sight, and the one not created yet. The one shown is
-    // seen.
+    // seen, and no longer the one its first turn just created.
     const prune = (chat, key) => {
         const threads = {};
         for (const [held, thread] of Object.entries(chat.threads))
             if (held === key || held === NEW || overall(held) || active.current.has(held) || thread.confirmation || thread.queued || thread.unseen)
-                threads[held] = held === key && thread.unseen ? {...thread, unseen: false} : thread;
+                threads[held] = held === key && (thread.unseen || thread.fresh) ? {...thread, unseen: false, fresh: false} : thread;
         return {...chat, selected: key, threads};
     };
     // A conversation being read and left is read no more.
@@ -754,10 +757,41 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
             return;
         }
         if (active.current.has(id)) return;
+        // One whose call waits shows as the chat holds it, its question and the
+        // answer of its turn with it, which the history does not hold: only
+        // whether the same call still waits is read, the whole history when it
+        // changed.
+        const waiting = !onDisplay && held?.conversation?.id === id ? held.confirmation : null;
+        if (waiting) {
+            select(id);
+            return perform(id, 'resuming', async ({signal, update}) => {
+                const {conversation, confirmation} = await client.getConversationState(id, {signal});
+                if (signal.aborted) return;
+                if (confirmation?.id === waiting.id) {
+                    update((previous) => ({...previous, conversation}));
+                    return conversation;
+                }
+                const page = await client.getMessages(id, {signal});
+                if (signal.aborted) return;
+                update((previous) => ({
+                    ...previous,
+                    conversation,
+                    messages: historyMessages(page.messages),
+                    ratings: historyRatings(page.messages),
+                    resumed: true,
+                    historyReady: true,
+                    historyCursor: page.next_cursor,
+                    partial: false,
+                    confirmation: confirmation ? {...confirmation, conversationId: conversation.id, assistantId: null} : null,
+                }));
+                return conversation;
+            });
+        }
         // The conversation shown, read again whole, keeps the model chosen since.
         const reread = onDisplay && held?.conversation?.id === id;
         select(id);
         return perform(id, 'resuming', async ({signal, update}) => {
+            // The call waiting, if any, stays until the read answers.
             update((previous) => ({
                 ...previous,
                 conversation: null,
@@ -766,7 +800,6 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                 historyReady: false,
                 historyCursor: '',
                 partial: false,
-                confirmation: null,
                 ratings: {},
             }));
             const {conversation, confirmation} = await client.getConversationState(id, {signal});
@@ -1096,6 +1129,19 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                     const words = wordsOf(prompt, skill);
                     if (words.trim()) update((previous) => (previous.queued ? previous : {...previous, queued: {text: words, context}}));
                 }
+                // The turns of the user run as many as the agent allows: the
+                // prompt goes back to the queue of its conversation, to be sent
+                // again, unless a message is queued there already.
+                if (error?.code === 'too_many_user_requests')
+                    update((previous) =>
+                        previous.queued
+                            ? previous
+                            : {
+                                  ...previous,
+                                  queued: {text: wordsOf(prompt, skill), context, ...(runModel ? {model: runModel} : {}), ...(skill ? {skill} : {})},
+                                  messages: previous.messages.filter((message) => message.id !== promptId && message.id !== answerId),
+                              }
+                    );
                 if (error?.code === 'model_unknown') {
                     if (runModel && kept === runModel) {
                         keepModelChoice(null);
@@ -1183,8 +1229,10 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
         const thread = state.scope === scope ? state.threads[id] : undefined;
         const item = thread?.queued;
         if (!item || thread.confirmation) return;
-        setState((previous) => changeThread(previous, id, (view) => ({...view, queued: null}), {create: false}));
-        void sendTo(id, promptOf(item.text, item.skill), item.context, item.model, item.skill);
+        const sent = sendTo(id, promptOf(item.text, item.skill), item.context, item.model, item.skill);
+        // The message leaves the queue once it goes: refused by its thread, it
+        // waits.
+        if (sent !== undefined) setState((previous) => changeThread(previous, id, (view) => ({...view, queued: null}), {create: false}));
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [releases, state.threads]);
 

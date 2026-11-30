@@ -196,29 +196,40 @@ describe('useAiChat, several conversations', () => {
         });
     });
 
-    it('keeps the model of the conversation on display when another is read out of sight', async () => {
+    it('keeps the model chosen in each conversation', async () => {
         client.getCapabilities = vi.fn().mockResolvedValue({feedback: false, models: true, skills: false});
         client.listModels = vi.fn().mockResolvedValue([
             {id: 'small', label: 'Small', default: true, ready: true},
             {id: 'big', label: 'Big', default: false, ready: true},
         ]);
-        let releaseFirst;
-        client.getMessages.mockImplementation((id) => {
-            const page = {messages: saved(id).map((message) => (message.role === 'assistant' ? {...message, model_id: id === 'first' ? 'big' : 'small'} : message)), next_cursor: ''};
-            return id === 'first' ? new Promise((resolve) => (releaseFirst = () => resolve(page))) : Promise.resolve(page);
-        });
+        client.getMessages.mockImplementation(async (id) => ({
+            messages: saved(id).map((message) => (message.role === 'assistant' && id === 'second' ? {...message, model_id: 'small'} : message)),
+            next_cursor: '',
+        }));
         const {result} = await setup();
         await waitFor(() => expect(result.current.models).toHaveLength(2));
+        await open(result, 'first');
         act(() => {
-            void result.current.resumeConversation('first');
+            result.current.selectModel('big');
         });
+        let sent;
+        act(() => {
+            sent = result.current.send('Why is it down?');
+        });
+        await waitFor(() => expect(result.current.pending).toBe('turn'));
+        expect(client.run.mock.calls[0][1]).toMatchObject({model: 'big'});
+        // The other conversation goes on with the model of its last turn.
         await open(result, 'second');
         expect(result.current.model).toBe('small');
-        await act(async () => {
-            releaseFirst?.();
+        act(() => {
+            result.current.selectModel('small');
         });
-        expect(result.current.conversation).toMatchObject({id: 'second'});
-        expect(result.current.model).toBe('small');
+        await open(result, 'first');
+        expect(result.current.model).toBe('big');
+        await act(async () => {
+            runs.first();
+            await sent;
+        });
     });
 
     it('clears an error of the list with the next operation', async () => {
@@ -361,5 +372,114 @@ describe('useAiChat, several conversations', () => {
         });
         expect(result.current.conversation).toMatchObject({id: 'second'});
         expect(result.current.conversations.map((item) => item.id)).toContain('created');
+    });
+    // The confirmation a call of first waits on, and the run that answers then
+    // waits on it.
+    const confirmation = {
+        id: 'confirmation-1', turn_id: 'first-turn-2', tool: {name: 'stop_instance', title: 'Stop an instance', destructive: true},
+        arguments: {path: 'test/svc/a', node: 'dev5n1'}, expires_at: '2026-11-30T12:00:00Z',
+    };
+    const waitOnce = () =>
+        client.run.mockImplementationOnce(async (_id, _input, {onEvent}) => {
+            onEvent({type: 'RUN_STARTED'});
+            for (const event of text('I will stop it', 'first-turn-2:2')) onEvent(event);
+            return {type: 'RUN_FINISHED', outcome: 'interrupt', turnId: 'first-turn-2', confirmation, tokens: null};
+        });
+    const ask = async (result, prompt) => {
+        await act(async () => {
+            await result.current.send(prompt);
+        });
+    };
+
+    it('shows a conversation waiting on a call as it was, its question and answer kept', async () => {
+        const {result} = await setup();
+        await open(result, 'first');
+        waitOnce();
+        await ask(result, 'Stop it on dev5n1');
+        expect(result.current.confirmation).toMatchObject({id: 'confirmation-1'});
+        client.getConversationState.mockImplementation(async (id) => ({
+            conversation: [first, second].find((item) => item.id === id),
+            confirmation: id === 'first' ? confirmation : null,
+        }));
+        await open(result, 'second');
+        expect(result.current.activity).toEqual({first: 'waiting'});
+        const reads = client.getMessages.mock.calls.length;
+        await open(result, 'first');
+        // The same call waits: the history, which holds no turn waiting, is not read.
+        expect(client.getMessages.mock.calls.length).toBe(reads);
+        expect(result.current.messages.slice(-2)).toMatchObject([
+            {role: 'user', text: 'Stop it on dev5n1'},
+            {role: 'assistant', text: 'I will stop it', status: 'awaiting_confirmation'},
+        ]);
+        expect(result.current.confirmation).toMatchObject({id: 'confirmation-1'});
+    });
+
+    it('reads a waiting conversation again when its call no longer waits', async () => {
+        const {result} = await setup();
+        await open(result, 'first');
+        waitOnce();
+        await ask(result, 'Stop it on dev5n1');
+        await open(result, 'second');
+        // Decided elsewhere: the agent tells no call waiting.
+        await open(result, 'first');
+        expect(result.current.confirmation).toBeNull();
+        expect(result.current.messages.map((message) => message.text)).toEqual(['Asked in first', 'Answered in first']);
+        expect(result.current.activity).toEqual({});
+    });
+
+    it('keeps telling a call waiting when its read is left', async () => {
+        const {result} = await setup();
+        await open(result, 'first');
+        waitOnce();
+        await ask(result, 'Stop it on dev5n1');
+        await open(result, 'second');
+        let release;
+        client.getConversationState.mockImplementationOnce(
+            (id) => new Promise((resolve) => (release = () => resolve({conversation: {id, title: 'First diagnostic'}, confirmation})))
+        );
+        act(() => {
+            void result.current.resumeConversation('first');
+        });
+        act(() => {
+            result.current.leaveConversation();
+        });
+        await act(async () => {
+            release?.();
+        });
+        expect(result.current.activity).toEqual({first: 'waiting'});
+        expect(result.current.anyWaiting).toBe(true);
+    });
+
+    it("queues again a turn refused at the limit of the user's turns", async () => {
+        const {result} = await setup();
+        await open(result, 'first');
+        const before = result.current.messages.length;
+        client.run.mockRejectedValueOnce(new AiAgentError('too_many_user_requests', 'Too many turns.', 429));
+        await ask(result, 'A third question');
+        expect(result.current.queued).toMatchObject({conversationId: 'first', text: 'A third question'});
+        expect(result.current.messages).toHaveLength(before);
+        expect(result.current.error).toBe('Too many turns.');
+        // No failure to tell once the turns end.
+        expect(result.current.ended.failed).toBe(false);
+    });
+
+    it('is fresh only while the first turn shows the conversation it created', async () => {
+        const {result} = await setup();
+        let sent;
+        act(() => {
+            sent = result.current.send('First question');
+        });
+        await waitFor(() => expect(result.current.conversation).toMatchObject({id: 'created'}));
+        expect(result.current.fresh).toBe(true);
+        act(() => {
+            result.current.leaveConversation();
+        });
+        await open(result, 'created');
+        expect(result.current.conversation).toMatchObject({id: 'created'});
+        expect(result.current.fresh).toBe(false);
+        await act(async () => {
+            runs.created();
+            await sent;
+        });
     });
 });
