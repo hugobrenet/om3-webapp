@@ -482,8 +482,10 @@ const AiChat = ({status}) => {
     const [dialog, setDialog] = useState("");
     const [tipsOpen, setTipsOpen] = useState(false);
     const [toolsOpen, setToolsOpen] = useState(false);
-    // The conversation the delete dialog asks about.
+    // The conversation the delete dialog asks about, and whether it was asked
+    // since the dialog opened: the error of a former attempt is not told again.
     const [deleting, setDeleting] = useState(null);
+    const [deleteAsked, setDeleteAsked] = useState(false);
     // The dialog of the composer replacing the message queued tells the error.
     const [replacing, setReplacing] = useState(false);
     // The export of the conversation on display: running, saved, or what
@@ -698,9 +700,13 @@ const AiChat = ({status}) => {
     );
 
     const confirmDialog = async () => {
+        setDeleteAsked(true);
         const result = await chat.deleteConversation(deleting?.id);
         if (result !== undefined && result !== false) setDialog("");
     };
+    // The deletion asked, of whichever conversation: its operation and its error.
+    const deletion = deleting ? chat.threadOf(deleting.id) : {pending: "", error: ""};
+    const deletingNow = deletion.pending === "deleting";
 
     const startRenaming = () => {
         renameEnded.current = false;
@@ -763,7 +769,7 @@ const AiChat = ({status}) => {
                             <Button
                                 variant="create"
                                 icon={<PlusIcon/>}
-                                disabled={busy}
+                                disabled={Boolean(chat.listPending)}
                                 onClick={() => {
                                     foldConversations();
                                     void chat.createConversation();
@@ -789,8 +795,8 @@ const AiChat = ({status}) => {
                                     />
                                 </div>
                             )}
-                            {chat.pending === "loading" && <Spinner label={t("ai.conversations.loading")}/>}
-                            {!chat.conversations.length && !busy && (
+                            {chat.listPending === "loading" && <Spinner label={t("ai.conversations.loading")}/>}
+                            {!chat.conversations.length && !chat.listPending && (
                                 <p className="text-ink-muted">{t("ai.conversations.empty")}</p>
                             )}
                             {chat.conversations.length > 0 && !groups.length && (
@@ -806,33 +812,51 @@ const AiChat = ({status}) => {
                                     <ul aria-labelledby={`ai-conversations-${group.key}`} className="space-y-0.5">
                                         {group.items.map((conversation) => {
                                             const selected = conversation.id === chat.conversation?.id;
+                                            // A turn running in it, or an action waiting: the
+                                            // others stay open meanwhile.
+                                            const activity = chat.activity[conversation.id];
+                                            const own = chat.threadOf(conversation.id);
                                             return (
                                                 <li key={conversation.id} className="flex items-center gap-1">
                                                     <button
                                                         type="button"
                                                         aria-current={selected ? "true" : undefined}
-                                                        disabled={busy}
+                                                        disabled={own.pending === "resuming" || own.pending === "deleting"}
                                                         onClick={() => {
                                                             foldConversations();
                                                             void chat.resumeConversation(conversation.id);
                                                         }}
                                                         className={cn(
-                                                            "min-w-0 flex-1 rounded-(--radius-control) px-2 py-1 text-left [overflow-wrap:anywhere] disabled:opacity-60",
+                                                            "flex min-w-0 flex-1 items-center gap-1.5 rounded-(--radius-control) px-2 py-1 text-left [overflow-wrap:anywhere] disabled:opacity-60",
                                                             selected
                                                                 ? "bg-surface-sunken font-medium text-ink"
                                                                 : "text-ink-muted hover:bg-surface-sunken hover:text-ink"
                                                         )}
                                                     >
-                                                        {titleOf(conversation)}
+                                                        <span className="min-w-0 flex-1">{titleOf(conversation)}</span>
+                                                        {activity === "answering" && (
+                                                            <span title={t("ai.conversations.running")} className="inline-flex shrink-0">
+                                                                <span aria-hidden="true" className="h-2 w-2 animate-pulse rounded-full bg-accent motion-reduce:animate-none"/>
+                                                                <span className="sr-only">{` — ${t("ai.conversations.running")}`}</span>
+                                                            </span>
+                                                        )}
+                                                        {activity === "waiting" && (
+                                                            <span title={t("ai.conversations.waiting")} className="inline-flex shrink-0 text-state-warn">
+                                                                <AlertTriangleIcon width={12} height={12} aria-hidden="true"/>
+                                                                <span className="sr-only">{` — ${t("ai.conversations.waiting")}`}</span>
+                                                            </span>
+                                                        )}
                                                     </button>
                                                     <IconButton
                                                         size="sm"
                                                         label={untrustedT(t, "ai.conversations.delete", {title: titleOf(conversation)})}
                                                         title={untrustedT(t, "ai.conversations.delete", {title: titleOf(conversation)})}
-                                                        disabled={busy}
+                                                        // Not under the turn that runs in it.
+                                                        disabled={activity === "answering" || own.pending !== ""}
                                                         className="text-ink-muted hover:text-state-down"
                                                         onClick={() => {
                                                             setDeleting(conversation);
+                                                            setDeleteAsked(false);
                                                             setDialog("delete");
                                                         }}
                                                     >
@@ -946,7 +970,7 @@ const AiChat = ({status}) => {
                                 </IconButton>
                                 {/* Folded, the panel still lets a conversation start from here. */}
                                 {!conversationsOpen && (
-                                    <Button size="sm" icon={<PlusIcon/>} disabled={busy} onClick={() => chat.createConversation()}>
+                                    <Button size="sm" icon={<PlusIcon/>} disabled={Boolean(chat.listPending)} onClick={() => chat.createConversation()}>
                                         {t("ai.conversations.new")}
                                     </Button>
                                 )}
@@ -1049,21 +1073,26 @@ const AiChat = ({status}) => {
                 open={ready && Boolean(dialog)}
                 title={t("ai.dialog.deleteTitle")}
                 onClose={() => {
-                    if (!busy) setDialog("");
+                    if (!deletingNow) setDialog("");
                 }}
                 footer={
                     <>
-                        <Button disabled={busy} onClick={() => setDialog("")}>
+                        <Button disabled={deletingNow} onClick={() => setDialog("")}>
                             {t("ai.dialog.cancel")}
                         </Button>
-                        <Button variant="delete" disabled={busy} onClick={confirmDialog}>
+                        <Button
+                            variant="delete"
+                            // Not while the conversation runs an operation, its turn or another.
+                            disabled={deletion.pending !== "" || (deleting !== null && chat.activity[deleting.id] === "answering")}
+                            onClick={confirmDialog}
+                        >
                             {t("ai.dialog.confirmDelete")}
                         </Button>
                     </>
                 }
             >
                 <p>{untrustedT(t, "ai.dialog.deleteText", {title: deleting ? titleOf(deleting) : ""})}</p>
-                {chat.error && <Alert>{chat.error}</Alert>}
+                {deleteAsked && deletion.error && <Alert>{deletion.error}</Alert>}
             </Dialog>
             <Dialog open={tipsOpen} size="md" title={t("ai.tips.title")} onClose={() => setTipsOpen(false)}>
                 <AiPromptTips/>

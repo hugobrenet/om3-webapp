@@ -19,6 +19,10 @@ const emptyState = (scope) => ({
     confirmation: null,
     // The feedback of the user per turn ID: {feedback, pending, error}.
     ratings: {},
+    // The message queued in the conversation, {text, context, model, skill}.
+    queued: null,
+    // The conversation was created by the turn running in it.
+    fresh: false,
 });
 // The last choice of a model of the user, kept by the browser for the next
 // visits: the agent of the webapp is the same for every cluster.
@@ -332,21 +336,69 @@ export const promptOf = (words, skill) => (typeof words === 'string' && words.tr
 // named alone.
 const wordsOf = (prompt, skill) => (skill && prompt === `/${skill}` ? '' : prompt);
 
+// The key of the conversation not created yet, as the page opens on: the
+// first message sent creates it, its turn going on under the ID it gets.
+const NEW = '';
+// The keys of the operations of no conversation: the list read, and a
+// conversation created by the button.
+const LIST = '#list';
+const CREATE = '#create';
+const overall = (key) => key === LIST || key === CREATE;
+
+// What one conversation holds: its thread, the operation it runs (pending),
+// the call it waits on, the feedback given in it and the model of its turns
+// (modelId). Each conversation has its own: a turn streams into its own while
+// the user reads another.
+const emptyThread = () => ({
+    conversation: null,
+    messages: [],
+    resumed: false,
+    historyReady: true,
+    historyCursor: '',
+    partial: false,
+    pending: '',
+    error: '',
+    notice: '',
+    confirmation: null,
+    ratings: {},
+    modelId: null,
+    // The message the user queued in it, sent once a run of it ends normally.
+    queued: null,
+    // Created by the turn that runs in it, the first one.
+    fresh: false,
+    // A turn of it ended out of sight on a failure or a stop: kept as it is
+    // until shown, the agent storing no such turn.
+    unseen: false,
+});
+const THREAD_FIELDS = Object.keys(emptyThread());
+const pickThread = (view) => Object.fromEntries(THREAD_FIELDS.map((field) => [field, view[field]]));
+// Apply a change to the view of one conversation, its own fields and the list
+// of the conversations; a conversation gone is not made again unless create.
+const changeThread = (chat, key, change, {create = true} = {}) => {
+    const thread = chat.threads[key] ?? (create ? emptyThread() : null);
+    if (!thread) return chat;
+    const next = change({...thread, conversations: chat.conversations});
+    return {...chat, conversations: next.conversations, threads: {...chat.threads, [key]: pickThread(next)}};
+};
+// The chat of a scope: the list, the conversation on display (selected) and
+// the conversations held, the one not created yet always.
+const emptyChat = (scope, opened = false) => ({scope, opened, conversations: [], selected: NEW, threads: {[NEW]: emptyThread()}});
+
 // interfaceContext gives what the page under the dock shows when a prompt is
 // sent, none on the page of the assistant (interface-context.ts).
 const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
-    const [state, setState] = useState(() => emptyState(scope));
-    // The queued message, {conversationId, text}, and its copy read after an
-    // await; release, the conversation whose run just ended normally.
-    const [queuedState, setQueuedState] = useState(null);
-    const queuedRef = useRef(null);
-    const setQueued = useCallback((value) => {
-        queuedRef.current = value;
-        setQueuedState(value);
-    }, []);
-    const [release, setRelease] = useState(null);
+    const [state, setState] = useState(() => emptyChat(scope));
+    // The conversations whose run just ended normally, which release their
+    // queued message.
+    const [releases, setReleases] = useState([]);
+    const releaseIn = (id) => setReleases((previous) => (previous.includes(id) ? previous : [...previous, id]));
     const epoch = useRef(0);
-    const active = useRef(null);
+    // The operations running, by the key of their conversation: one at most
+    // each, the conversations running theirs side by side.
+    const active = useRef(new Map());
+    // The turns that ended, counted, and whether one failed since no turn ran.
+    const [ended, setEnded] = useState({count: 0, failed: false});
+    const failedSinceRest = useRef(false);
     const nextId = useRef(0);
     // Feedback requests run beside turns and are canceled with the scope.
     const feedbackRequests = useRef(new Set());
@@ -465,96 +517,176 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
             setSkillsRetry((count) => count + 1);
     };
     const modelList = modelsOffered && modelsOwn && models.list?.length >= 2 ? models.list : null;
-    // The model chosen, by its ID: the choice of the user or the model of
-    // the conversation opened, else the last choice of the user the browser
-    // keeps, read once, else the default. An ID the list no longer holds, or
-    // that the user cannot run on, is passed over. A new conversation, or one
-    // that names no model, starts from the choice kept.
-    const [choice, setChoice] = useState({scope, id: null});
+    // The model of a conversation, by its ID: the one chosen in it or of
+    // its last turn, else the last choice of the user the browser keeps, read
+    // once, else the default. An ID the list no longer holds, or that the user
+    // cannot run on, is passed over. A new conversation, or one that names no
+    // model, starts from the choice kept. Each conversation holds its own: one
+    // read out of sight does not change the one on display.
     const [kept, setKept] = useState(readModelChoice);
     const offered = (id) => Boolean(id && modelList?.some((item) => item.id === id && item.ready));
-    const forgetConversationModel = () => setChoice({scope, id: null});
-    let model = null;
-    if (modelList) {
-        if (choice.scope === scope && offered(choice.id)) model = choice.id;
-        else if (offered(kept)) model = kept;
-        else model = modelList.find((item) => item.default && item.ready)?.id ?? modelList.find((item) => item.ready)?.id ?? null;
-    }
-    const selectModel = (id) => {
-        if (!offered(id)) return;
-        keepModelChoice(id);
-        setKept(id);
-        setChoice({scope, id});
+    const modelOf = (thread) => {
+        if (!modelList) return null;
+        if (offered(thread?.modelId)) return thread.modelId;
+        if (offered(kept)) return kept;
+        return modelList.find((item) => item.default && item.ready)?.id ?? modelList.find((item) => item.ready)?.id ?? null;
     };
 
+    // Run an operation of a conversation, key, one at a time each: update
+    // changes the view of its conversation, commit the whole chat, rekey goes
+    // on under the conversation a first turn created.
     const perform = useCallback(
-        async (kind, action) => {
-            if (!ready || !client || active.current) return undefined;
-            const operation = {controller: new AbortController(), epoch: epoch.current};
-            active.current = operation;
-            const current = () => operation.epoch === epoch.current && active.current === operation;
-            const update = (change) => {
-                if (current() && !operation.controller.signal.aborted)
-                    setState((previous) =>
-                        previous.scope === scope ? change(previous) : previous
-                    );
+        async (key, kind, action) => {
+            if (!ready || !client || active.current.has(key)) return undefined;
+            // origin, the key it started under: a view not rendered again since
+            // the first turn created its conversation still finds it by it.
+            const operation = {controller: new AbortController(), epoch: epoch.current, key, origin: key, kind};
+            active.current.set(key, operation);
+            const current = () => operation.epoch === epoch.current && active.current.get(operation.key) === operation;
+            const live = () => current() && !operation.controller.signal.aborted;
+            const commit = (change) => {
+                if (live()) setState((previous) => (previous.scope === scope ? change(previous) : previous));
             };
-            setState((previous) => ({
-                ...(previous.scope === scope ? previous : emptyState(scope)),
-                pending: kind,
-                error: '',
-                notice: '',
-            }));
+            // The key read now: the change goes to the conversation the
+            // operation is of when it is asked, React applying it later.
+            const update = (change) => {
+                const key = operation.key;
+                commit((previous) => changeThread(previous, key, change));
+            };
+            const rekey = (to) => {
+                if (!live() || to === operation.key || active.current.has(to)) return;
+                const from = operation.key;
+                active.current.delete(from);
+                active.current.set(to, operation);
+                operation.key = to;
+                setState((previous) => {
+                    if (previous.scope !== scope) return previous;
+                    const threads = {...previous.threads, [to]: previous.threads[from] ?? emptyThread()};
+                    delete threads[from];
+                    if (from === NEW) threads[NEW] = emptyThread();
+                    return {...previous, threads, selected: previous.selected === from ? to : previous.selected};
+                });
+            };
+            // An operation clears what the last ones told: the error of the
+            // list or of a creation too, told in every conversation.
+            setState((previous) => {
+                let next = changeThread(previous.scope === scope ? previous : emptyChat(scope), key, (view) => ({
+                    ...view,
+                    pending: kind,
+                    error: '',
+                    notice: '',
+                }));
+                for (const held of [LIST, CREATE])
+                    if (held !== key && next.threads[held]?.error)
+                        next = {...next, threads: {...next.threads, [held]: {...next.threads[held], error: ''}}};
+                return next;
+            });
+            let failed = false;
             try {
-                const result = await action({signal: operation.controller.signal, update});
-                return current() && !operation.controller.signal.aborted ? result : undefined;
+                const result = await action({signal: operation.controller.signal, update, commit, rekey});
+                return live() ? result : undefined;
             } catch (error) {
                 if (current()) {
                     const stopped =
                         operation.controller.signal.aborted || error?.name === 'AbortError';
-                    setState((previous) => ({
-                        ...previous,
-                        error: stopped ? '' : errorMessage(error),
-                        notice: stopped
-                            ? 'Stopped. The turn was not retried. Actions already performed are not undone.'
-                            : '',
-                        messages: previous.messages.map((message) =>
-                            message.status !== 'running'
-                                ? message
-                                : {
-                                      ...message,
-                                      status: stopped ? 'stopped' : 'failed',
-                                      liveSince: null,
-                                      steps: message.steps.map((step) =>
-                                          ['running', 'pending'].includes(step.status)
-                                              ? {...step, status: 'interrupted'}
-                                              : step
-                                      ),
-                                  }
-                        ),
-                    }));
+                    failed = !stopped;
+                    const failedKey = operation.key;
+                    setState((previous) =>
+                        changeThread(
+                            previous,
+                            failedKey,
+                            (view) => ({
+                                ...view,
+                                // Kept until shown, ended out of sight.
+                                unseen: view.unseen || ((kind === 'turn' || kind === 'confirming') && previous.selected !== failedKey),
+                                error: stopped ? '' : errorMessage(error),
+                                notice: stopped
+                                    ? 'Stopped. The turn was not retried. Actions already performed are not undone.'
+                                    : '',
+                                messages: view.messages.map((message) =>
+                                    message.status !== 'running'
+                                        ? message
+                                        : {
+                                              ...message,
+                                              status: stopped ? 'stopped' : 'failed',
+                                              liveSince: null,
+                                              steps: message.steps.map((step) =>
+                                                  ['running', 'pending'].includes(step.status)
+                                                      ? {...step, status: 'interrupted'}
+                                                      : step
+                                              ),
+                                          }
+                                ),
+                            }),
+                            {create: false}
+                        )
+                    );
                 }
                 return undefined;
             } finally {
                 if (current()) {
-                    active.current = null;
-                    setState((previous) => ({...previous, pending: ''}));
+                    const doneKey = operation.key;
+                    active.current.delete(doneKey);
+                    setState((previous) => changeThread(previous, doneKey, (view) => ({...view, pending: ''}), {create: false}));
+                    if (kind === 'turn' || kind === 'confirming') {
+                        // A failure is told once no turn runs, whatever ends after it.
+                        if (failed) failedSinceRest.current = true;
+                        const failedSince = failedSinceRest.current;
+                        setEnded((previous) => ({count: previous.count + 1, failed: failedSince}));
+                        const answering = [...active.current.values()].some((running) => running.kind === 'turn' || running.kind === 'confirming');
+                        if (!answering) failedSinceRest.current = false;
+                    }
                 }
             }
         },
         [client, ready, scope]
     );
 
+    // Show the conversation key: the ones left are dropped, but those running
+    // an operation, waiting on a call, holding a message queued or a turn
+    // that ended out of sight, and the one not created yet. The one shown is
+    // seen.
+    const prune = (chat, key) => {
+        const threads = {};
+        for (const [held, thread] of Object.entries(chat.threads))
+            if (held === key || held === NEW || overall(held) || active.current.has(held) || thread.confirmation || thread.queued || thread.unseen)
+                threads[held] = held === key && thread.unseen ? {...thread, unseen: false} : thread;
+        return {...chat, selected: key, threads};
+    };
+    // A conversation being read and left is read no more.
+    const select = (key) => {
+        const leaving = state.scope === scope ? state.selected : null;
+        const reading = leaving !== null && leaving !== key ? active.current.get(leaving) : undefined;
+        if (reading?.kind === 'resuming') reading.controller.abort();
+        setState((previous) => (previous.scope === scope ? prune(previous, key) : previous));
+    };
+    // The conversation on display, as the chat holds it.
+    const shown = (state.scope === scope && state.threads[state.selected]) || emptyThread();
+    const model = modelOf(shown);
+    // Chosen, the model goes with the conversation on display, and is kept for
+    // the next ones.
+    const selectModel = (id) => {
+        if (!offered(id)) return;
+        keepModelChoice(id);
+        setKept(id);
+        setState((previous) => (previous.scope === scope ? changeThread(previous, previous.selected, (view) => ({...view, modelId: id})) : previous));
+    };
+
     const refreshConversations = useCallback(
         () =>
-            perform('loading', async ({signal, update}) => {
+            perform(LIST, 'loading', async ({signal, commit}) => {
                 const conversations = await client.listConversations({signal});
-                update((previous) => ({
+                commit((previous) => ({
                     ...previous,
                     conversations,
-                    conversation:
-                        conversations.find((item) => item.id === previous.conversation?.id) ||
-                        previous.conversation,
+                    threads: Object.fromEntries(
+                        Object.entries(previous.threads).map(([key, thread]) => [
+                            key,
+                            thread.conversation
+                                ? {...thread, conversation: conversations.find((item) => item.id === thread.conversation.id) || thread.conversation}
+                                : thread,
+                        ])
+                    ),
                 }));
             }),
         [client, perform]
@@ -563,15 +695,15 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     useEffect(() => {
         epoch.current++;
         // Opened for this scope, ready: what the chat shows is its own from now on.
-        setState({...emptyState(scope), opened: ready});
-        // Another identity or cluster: the queue is lost, as it is kept in memory only.
-        setQueued(null);
-        setRelease(null);
+        setState(emptyChat(scope, ready));
+        // Another identity or cluster: the queues are lost, as they are kept in memory only.
+        setReleases([]);
+        failedSinceRest.current = false;
         if (ready) void refreshConversations();
         return () => {
             epoch.current++;
-            active.current?.controller.abort();
-            active.current = null;
+            for (const operation of active.current.values()) operation.controller.abort();
+            active.current.clear();
             for (const controller of feedbackRequests.current) controller.abort();
             feedbackRequests.current.clear();
         };
@@ -579,21 +711,18 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
 
     const createConversation = () => {
         retryCapabilities();
-        forgetConversationModel();
-        return perform('creating', async ({signal, update}) => {
+        // Shown unless the user opened another meanwhile.
+        const from = state.scope === scope ? state.selected : NEW;
+        return perform(CREATE, 'creating', async ({signal, commit}) => {
             const conversation = await client.createConversation({signal});
-            update((previous) => ({
-                ...previous,
-                conversation,
-                conversations: [conversation, ...previous.conversations],
-                messages: [],
-                resumed: false,
-                historyReady: true,
-                historyCursor: '',
-                partial: false,
-                confirmation: null,
-                ratings: {},
-            }));
+            commit((previous) => {
+                const next = {
+                    ...previous,
+                    conversations: [conversation, ...previous.conversations],
+                    threads: {...previous.threads, [conversation.id]: {...emptyThread(), conversation}},
+                };
+                return previous.selected === from ? prune(next, conversation.id) : next;
+            });
             return conversation;
         });
     };
@@ -601,22 +730,34 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // Back to no conversation, as the page opens: the next message sent creates
     // one. Nothing is asked of the agent: a question put in the message box by a
     // link leaves no empty conversation behind when it is not sent.
+    // A turn running in the conversation left goes on, out of sight.
     const leaveConversation = () => {
-        if (!ready || active.current || state.scope !== scope || state.conversation === null) return;
-        forgetConversationModel();
-        setState((previous) => ({
-            ...emptyState(scope),
-            opened: true,
-            conversations: previous.scope === scope ? previous.conversations : [],
-        }));
+        if (!ready || state.scope !== scope || state.selected === NEW) return;
+        setState((previous) =>
+            previous.scope !== scope
+                ? previous
+                : prune({...previous, threads: active.current.has(NEW) ? previous.threads : {...previous.threads, [NEW]: emptyThread()}}, NEW)
+        );
     };
 
     const resumeConversation = (id) => {
         retryCapabilities();
-        if (state.scope === scope && state.conversation?.id === id && !state.partial) return;
+        const held = state.scope === scope ? state.threads[id] : undefined;
+        const onDisplay = state.scope === scope && state.selected === id;
+        if (onDisplay && held?.conversation?.id === id && !held.partial) return;
+        // A conversation whose turn runs, or whose turn ended out of sight,
+        // shows as the chat holds it: read again, it would lose what its run
+        // streams, or the turn the agent did not store. One whose call waits is
+        // read again: the decision may have been taken elsewhere.
+        if (!onDisplay && held && (active.current.has(id) || held.unseen)) {
+            select(id);
+            return;
+        }
+        if (active.current.has(id)) return;
         // The conversation shown, read again whole, keeps the model chosen since.
-        const reread = state.scope === scope && state.conversation?.id === id;
-        return perform('resuming', async ({signal, update}) => {
+        const reread = onDisplay && held?.conversation?.id === id;
+        select(id);
+        return perform(id, 'resuming', async ({signal, update}) => {
             update((previous) => ({
                 ...previous,
                 conversation: null,
@@ -633,10 +774,11 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
             const page = await client.getMessages(id, {signal});
             if (signal.aborted) return;
             // Another conversation goes on with the model of its last turn.
-            if (!reread) setChoice({scope, id: lastModelOf(page.messages)});
             update((previous) => ({
                 ...previous,
                 conversation,
+                fresh: false,
+                modelId: reread ? previous.modelId : lastModelOf(page.messages),
                 messages: historyMessages(page.messages),
                 ratings: historyRatings(page.messages),
                 resumed: true,
@@ -652,14 +794,14 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     const loadOlderMessages = () => {
         if (
             state.scope !== scope ||
-            !state.conversation ||
-            !state.historyReady ||
-            !state.historyCursor
+            !shown.conversation ||
+            !shown.historyReady ||
+            !shown.historyCursor
         )
             return;
-        return perform('history', async ({signal, update}) => {
-            const page = await client.getMessages(state.conversation.id, {
-                before: state.historyCursor,
+        return perform(shown.conversation.id, 'history', async ({signal, update}) => {
+            const page = await client.getMessages(shown.conversation.id, {
+                before: shown.historyCursor,
                 signal,
             });
             update((previous) => {
@@ -681,9 +823,9 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     };
 
     const renameConversation = (title) => {
-        if (state.scope !== scope || !state.conversation) return;
-        return perform('renaming', async ({signal, update}) => {
-            const conversation = await client.renameConversation(state.conversation.id, title, {
+        if (state.scope !== scope || !shown.conversation) return;
+        return perform(shown.conversation.id, 'renaming', async ({signal, update}) => {
+            const conversation = await client.renameConversation(shown.conversation.id, title, {
                 signal,
             });
             update((previous) => ({
@@ -699,28 +841,19 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
 
     // Delete a conversation, the current one by default; another leaves the
     // conversation shown as it is.
-    const deleteConversation = (id = state.conversation?.id) => {
-        if (state.scope !== scope || !id) return;
-        return perform('deleting', async ({signal, update}) => {
+    const deleteConversation = (id = shown.conversation?.id) => {
+        // A conversation whose turn runs is not deleted under it.
+        if (state.scope !== scope || !id || active.current.has(id)) return;
+        return perform(id, 'deleting', async ({signal, commit}) => {
             await client.deleteConversation(id, {signal});
-            // A message queued for it goes with it, and its model.
-            if (queuedRef.current?.conversationId === id) setQueued(null);
-            if (state.conversation?.id === id) forgetConversationModel();
-            update((previous) => previous.conversation?.id !== id ? {
-                ...previous,
-                conversations: previous.conversations.filter((item) => item.id !== id),
-            } : ({
-                ...previous,
-                conversation: null,
-                messages: [],
-                resumed: false,
-                conversations: previous.conversations.filter((item) => item.id !== id),
-                historyReady: true,
-                historyCursor: '',
-                partial: false,
-                confirmation: null,
-                ratings: {},
-            }));
+            // A message queued in it goes with it, and its model.
+            commit((previous) => {
+                const threads = {...previous.threads};
+                delete threads[id];
+                const next = {...previous, threads, conversations: previous.conversations.filter((item) => item.id !== id)};
+                if (previous.selected !== id) return next;
+                return {...next, selected: NEW, threads: active.current.has(NEW) ? threads : {...threads, [NEW]: emptyThread()}};
+            });
             return true;
         });
     };
@@ -731,15 +864,21 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // Give, replace (feedback) or withdraw (null) the feedback of the user on
     // the turn of an answer of the current conversation.
     const rateTurn = async (turnId, feedback) => {
-        const conversationId = state.scope === scope ? state.conversation?.id : null;
-        if (!ready || !client || !feedbackEnabled || !conversationId || typeof turnId !== 'string' || state.ratings[turnId]?.pending) return false;
+        const conversationId = state.scope === scope ? shown.conversation?.id : null;
+        if (!ready || !client || !feedbackEnabled || !conversationId || typeof turnId !== 'string' || shown.ratings[turnId]?.pending) return false;
         const requestEpoch = epoch.current;
         const controller = new AbortController();
         feedbackRequests.current.add(controller);
+        // The conversation rated, whichever is on display meanwhile.
         const setRating = (change) =>
             setState((previous) =>
-                previous.scope === scope && previous.conversation?.id === conversationId && epoch.current === requestEpoch
-                    ? {...previous, ratings: {...previous.ratings, [turnId]: change(previous.ratings[turnId])}}
+                previous.scope === scope && epoch.current === requestEpoch
+                    ? changeThread(
+                          previous,
+                          conversationId,
+                          (view) => ({...view, ratings: {...view.ratings, [turnId]: change(view.ratings[turnId])}}),
+                          {create: false}
+                      )
                     : previous
             );
         setRating((rating) => ({feedback: rating?.feedback || null, pending: true, error: ''}));
@@ -814,18 +953,18 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // editedArgs, with an approval of an editable call, are the arguments the
     // user edited, a full replacement of those of the call.
     const decide = (approved, editedArgs) => {
-        const confirmation = state.scope === scope ? state.confirmation : null;
+        const confirmation = state.scope === scope ? shown.confirmation : null;
         if (!confirmation || typeof approved !== 'boolean' || (editedArgs !== undefined && (!approved || !confirmation.editable))) return;
-        const held = heldMessages(state.messages);
+        const held = heldMessages(shown.messages);
         // The conversation whose run ended normally, which releases the queue.
-        let ended = null;
+        let endedIn = null;
         const releaseAfter = (outcome) => {
-            if (outcome && ended) setRelease({conversationId: ended});
+            if (outcome && endedIn) releaseIn(endedIn);
             return outcome;
         };
-        return perform('confirming', async ({signal, update}) => {
+        return perform(confirmation.conversationId, 'confirming', async ({signal, update}) => {
             let answerId = confirmation.assistantId;
-            const exists = state.messages.some((message) => message.id === answerId);
+            const exists = shown.messages.some((message) => message.id === answerId);
             if (!exists) answerId = `local:${++nextId.current}`;
             update((previous) => ({
                 ...previous,
@@ -837,16 +976,28 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                     : [...previous.messages, assistantMessage(answerId, {turn_id: confirmation.turn_id})],
             }));
             let result;
+            // Whether the run streamed: refused before, the decision was not taken.
+            let streamed = false;
+            const onEvent = runEvents(answerId, update, {name: confirmation.tool.name, editedArgs});
             try {
                 result = await client.run(
                     confirmation.conversationId,
                     {held, resume: {interruptId: confirmation.id, approved, ...(editedArgs ? {editedArgs} : {})}},
-                    {signal, onEvent: runEvents(answerId, update, {name: confirmation.tool.name, editedArgs})}
+                    {
+                        signal,
+                        onEvent: (event) => {
+                            streamed = true;
+                            onEvent(event);
+                        },
+                    }
                 );
             } catch (error) {
-                // The agent refused the edit: the action still waits, for the
-                // user to correct the form.
-                if (error?.code === 'invalid_edited_arguments')
+                // The agent refused the edit, or refused the run for a while
+                // before it began, such as with the turns of the user at their
+                // limit, or could not be reached: the action still waits, for
+                // the user to correct the form or decide again.
+                const passing = error?.status === 429 || error?.status === 503 || error?.code === 'network_error';
+                if (error?.code === 'invalid_edited_arguments' || (!streamed && !signal.aborted && passing))
                     update((previous) => ({
                         ...previous,
                         confirmation,
@@ -859,7 +1010,7 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                 throw error;
             }
             finish(result, confirmation.conversationId, answerId, update);
-            if (result.outcome === 'success') ended = confirmation.conversationId;
+            if (result.outcome === 'success') endedIn = confirmation.conversationId;
             return true;
         }).then(releaseAfter);
     };
@@ -869,14 +1020,18 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // The model is the one chosen when it is sent, or, for a queued message,
     // when it was queued. skill, the name of a skill of the list, the agent
     // loads first.
-    const send = (prompt, context = interfaceContext(), runModel = model, skill = undefined) => {
-        if (!state.historyReady || state.confirmation || typeof prompt !== 'string' || !prompt.trim()) return;
+    // Send in the conversation key, the one on display by default, such as
+    // its queued message once its run ended, whichever is on display then.
+    const sendTo = (key, prompt, context = interfaceContext(), runModel, skill = undefined) => {
+        const thread = state.scope === scope ? state.threads[key] : undefined;
+        if (!thread || !thread.historyReady || thread.confirmation || typeof prompt !== 'string' || !prompt.trim()) return;
         retryCapabilities();
-        const current = state.scope === scope ? state.conversation : null;
+        if (runModel === undefined) runModel = modelOf(thread);
+        const current = thread.conversation;
         // The conversation whose run ended normally, which releases the queue.
-        let ended = null;
-        const held = current ? heldMessages(state.messages) : [];
-        return perform('turn', async ({signal, update}) => {
+        let endedIn = null;
+        const held = current ? heldMessages(thread.messages) : [];
+        return perform(current ? current.id : NEW, 'turn', async ({signal, update, rekey}) => {
             // The prompt goes by the ID the webapp gives it, which the agent keeps.
             const promptId = client.newId();
             const answerId = `local:${++nextId.current}`;
@@ -897,7 +1052,11 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                     conversation,
                     conversations: [conversation, ...previous.conversations],
                     resumed: false,
+                    fresh: true,
                 }));
+                // The turn goes on under its conversation, the one not created yet
+                // free for another.
+                rekey(conversation.id);
             }
             if (signal.aborted) return;
             let result;
@@ -935,28 +1094,33 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
                         }),
                     }));
                     const words = wordsOf(prompt, skill);
-                    if (words.trim() && !queuedRef.current) setQueued({conversationId: conversation.id, text: words, context});
+                    if (words.trim()) update((previous) => (previous.queued ? previous : {...previous, queued: {text: words, context}}));
                 }
                 if (error?.code === 'model_unknown') {
                     if (runModel && kept === runModel) {
                         keepModelChoice(null);
                         setKept(null);
                     }
-                    if (runModel === model) setChoice({scope, id: modelList?.find((item) => item.default)?.id ?? null});
+                    const fallback = modelList?.find((item) => item.default)?.id ?? null;
                     readModelsAgain();
-                    if (!queuedRef.current) {
-                        setQueued({conversationId: conversation.id, text: wordsOf(prompt, skill), context, ...(skill ? {skill} : {})});
-                        update((previous) => ({
-                            ...previous,
-                            messages: previous.messages.filter((message) => message.id !== promptId && message.id !== answerId),
-                        }));
-                    }
+                    // In its own conversation, whichever is on display: the default
+                    // model chosen there if that model was, the prompt queued there.
+                    update((previous) => ({
+                        ...previous,
+                        ...(runModel === modelOf(previous) ? {modelId: fallback} : {}),
+                        ...(previous.queued
+                            ? {}
+                            : {
+                                  queued: {text: wordsOf(prompt, skill), context, ...(skill ? {skill} : {})},
+                                  messages: previous.messages.filter((message) => message.id !== promptId && message.id !== answerId),
+                              }),
+                    }));
                 }
                 throw error;
             }
             finish(result, conversation.id, answerId, update);
             if (result.outcome === 'interrupt') return true;
-            ended = conversation.id;
+            endedIn = conversation.id;
             // The agent titles a conversation after its first completed turn: read
             // it back, so the list does not keep an untitled entry.
             if (!conversation.title && !signal.aborted) {
@@ -976,10 +1140,11 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
             }
             return true;
         }).then((outcome) => {
-            if (outcome && ended) setRelease({conversationId: ended});
+            if (outcome && endedIn) releaseIn(endedIn);
             return outcome;
         });
     };
+    const send = (prompt, context, runModel, skill) => sendTo(state.selected, prompt, context, runModel, skill);
 
     // The message the user queued while a turn ran or a confirmation waited,
     // in memory only: it goes once a run of its conversation ends normally,
@@ -992,48 +1157,45 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
         // The page it is asked from, the model chosen and the skill asked go
         // with it, whatever page the user is on, and model chosen, once it is
         // sent.
-        setQueued({
-            conversationId: state.scope === scope ? state.conversation?.id ?? null : null,
-            text,
-            context: interfaceContext(),
-            ...(model ? {model} : {}),
-            ...(skill ? {skill} : {}),
-        });
+        if (state.scope !== scope) return false;
+        const item = {text, context: interfaceContext(), ...(model ? {model} : {}), ...(skill ? {skill} : {})};
+        setState((previous) => changeThread(previous, previous.selected, (view) => ({...view, queued: item})));
         return true;
     };
-    const unqueue = () => setQueued(null);
-    // Take the queued text back, such as into the message box of the view
-    // the user goes to: it leaves the queue.
+    const unqueue = () =>
+        setState((previous) => changeThread(previous, previous.selected, (view) => ({...view, queued: null}), {create: false}));
+    // Take the queued text back, such as into the message box: it leaves the queue.
     const takeQueued = () => {
-        const text = queuedRef.current?.text ?? null;
-        setQueued(null);
+        const text = shown.queued?.text ?? null;
+        unqueue();
         return text;
     };
 
     // Once the run that released it is over and rendered, send the queued
-    // message, from a state up to date, if it belongs to that conversation and
-    // nothing else waits. Should another operation start before this effect
-    // runs, the release waits for it, and the message goes once it is over.
+    // message of its conversation, from a state up to date, if nothing else
+    // waits there, whichever conversation is on display. Should another
+    // operation of it start before this effect runs, the release waits for it.
     useEffect(() => {
-        if (!release || state.pending || active.current) return;
-        setRelease(null);
-        const item = queuedRef.current;
-        const conversationId = state.scope === scope ? state.conversation?.id : null;
-        if (!item || state.confirmation || conversationId !== release.conversationId) return;
-        if (item.conversationId !== null && item.conversationId !== conversationId) return;
-        setQueued(null);
-        void send(promptOf(item.text, item.skill), item.context, item.model, item.skill);
+        if (!releases.length) return;
+        const id = releases.find((held) => !active.current.has(held) && !state.threads[held]?.pending);
+        if (id === undefined) return;
+        setReleases((previous) => previous.filter((held) => held !== id));
+        const thread = state.scope === scope ? state.threads[id] : undefined;
+        const item = thread?.queued;
+        if (!item || thread.confirmation) return;
+        setState((previous) => changeThread(previous, id, (view) => ({...view, queued: null}), {create: false}));
+        void sendTo(id, promptOf(item.text, item.skill), item.context, item.model, item.skill);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [release, state.pending]);
+    }, [releases, state.threads]);
 
     // Ask what the call waiting would do with the arguments the user edited:
     // nothing runs, and the call waits again under a new confirmation, whose
     // preview is of the edit. A refused edit leaves the confirmation as it was.
     const previewAgain = (editedArgs) => {
-        const confirmation = state.scope === scope ? state.confirmation : null;
+        const confirmation = state.scope === scope ? shown.confirmation : null;
         if (!confirmation?.editable || !editedArgs || typeof editedArgs !== 'object' || Array.isArray(editedArgs)) return;
-        const held = heldMessages(state.messages);
-        return perform('previewing', async ({signal, update}) => {
+        const held = heldMessages(shown.messages);
+        return perform(confirmation.conversationId, 'previewing', async ({signal, update}) => {
             const result = await client.run(
                 confirmation.conversationId,
                 {held, resume: {interruptId: confirmation.id, preview: true, editedArgs, pending: {name: confirmation.tool.name, arguments: confirmation.arguments}}},
@@ -1048,11 +1210,15 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
         });
     };
 
+    // Stop the operation of the conversation on display, its turn: the others go on.
     const stop = () => {
-        if (active.current) {
-            active.current.controller.abort();
-            setState((previous) => ({...previous, notice: 'Stopping…'}));
-        }
+        const operation =
+            active.current.get(state.selected) ??
+            [...active.current.values()].find((running) => running.origin === state.selected && running.key !== running.origin);
+        if (!operation) return;
+        operation.controller.abort();
+        const key = operation.key;
+        setState((previous) => changeThread(previous, key, (view) => ({...view, notice: 'Stopping…'}), {create: false}));
     };
 
     // Never render a transcript belonging to a previous session or target.
@@ -1063,9 +1229,51 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
     // render to the next, which the views watch.
     const closed = useMemo(() => emptyState(scope), [scope]);
     const opening = useMemo(() => ({...emptyState(scope), historyReady: false, opening: true}), [scope]);
-    const visible = ready && state.scope === scope && state.opened ? state : ready ? opening : closed;
+    const own = ready && state.scope === scope && state.opened;
+    // What runs or waits in each conversation, by its ID: the list tells it.
+    const activity = useMemo(() => {
+        const result = {};
+        if (!own) return result;
+        for (const [key, thread] of Object.entries(state.threads)) {
+            if (key === NEW || overall(key)) continue;
+            if (thread.pending === 'turn' || thread.pending === 'confirming') result[key] = 'answering';
+            else if (thread.confirmation) result[key] = 'waiting';
+        }
+        return result;
+    }, [own, state.threads]);
+    const anyAnswering =
+        own && (Object.values(activity).includes('answering') || ['turn', 'confirming'].includes(state.threads[NEW]?.pending));
+    const anyWaiting = own && Object.values(activity).includes('waiting');
+    // The operations of no conversation, told with the one on display.
+    const listPending = own ? state.threads[LIST]?.pending || state.threads[CREATE]?.pending || '' : '';
+    const listError = own ? state.threads[LIST]?.error || state.threads[CREATE]?.error || '' : '';
+    const view = own
+        ? {
+              ...emptyState(scope),
+              opened: true,
+              conversations: state.conversations,
+              ...pickThread(shown),
+              pending: shown.pending || listPending,
+              error: shown.error || listError,
+              queued: shown.queued ? {conversationId: shown.conversation?.id ?? null, ...shown.queued} : null,
+          }
+        : null;
+    const visible = view ?? (ready ? opening : closed);
+    // The operation and the error of a conversation, such as one being deleted.
+    const threadOf = (id) => {
+        const thread = own ? state.threads[id] : undefined;
+        return {pending: thread?.pending || '', error: thread?.error || ''};
+    };
     return {
         ...visible,
+        modelId: undefined,
+        unseen: undefined,
+        activity,
+        anyAnswering,
+        anyWaiting,
+        ended,
+        listPending,
+        threadOf,
         createConversation,
         leaveConversation,
         resumeConversation,
@@ -1076,7 +1284,6 @@ const useAiChat = ({client, ready, scope, interfaceContext = () => []}) => {
         send,
         stop,
         approve: (editedArgs) => decide(true, editedArgs),
-        queued: queuedState,
         queue,
         unqueue,
         takeQueued,

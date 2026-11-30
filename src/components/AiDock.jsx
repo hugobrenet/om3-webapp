@@ -590,6 +590,7 @@ function DockPanel({dock, status, onFold}) {
                     type="button"
                     aria-label={t("ai.conversations.new")}
                     title={t("ai.conversations.new")}
+                    // Not during a turn: the dock, without a list, would lose sight of it.
                     disabled={busy || !chat.conversation}
                     onClick={chat.leaveConversation}
                     className={ICON_BUTTON}

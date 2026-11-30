@@ -4076,6 +4076,8 @@
       "noMatch": "No conversation matches.",
       "untitled": "Untitled conversation",
       "delete": "Delete {{title}}",
+      "running": "Turn running",
+      "waiting": "Action awaiting your decision",
       "groups": {
         "today": "Today",
         "yesterday": "Yesterday",

@@ -163,7 +163,9 @@ describe('the message queued while the agent answers', () => {
         expect(mocks.client.run).toHaveBeenCalledTimes(1);
     });
 
-    test('stays after a stop, sent again on demand, and comes back into the box of another conversation', async () => {
+    test('stays after a stop, sent again on demand, and stays with its conversation when another opens', async () => {
+        const created = {id: 'new', title: ''};
+        mocks.client.getConversationState.mockImplementation(async (id) => ({conversation: id === 'existing' ? existing : created, confirmation: null}));
         const {container} = await start();
         type('Second');
         fireEvent.click(screen.getByRole('button', {name: 'Queue'}));
@@ -179,8 +181,16 @@ describe('the message queued while the agent answers', () => {
         await waitFor(() => expect(mocks.client.getMessages).toHaveBeenCalledWith('existing', expect.anything()));
         await waitFor(() => expect(screen.getByRole('heading', {name: 'Previous diagnostic'})).toBeInTheDocument());
         await waitFor(() => expect(screen.getByRole('button', {name: 'Previous diagnostic'})).toBeEnabled());
-        expect(box()).toHaveValue('Second');
+        // The other conversation opens with an empty box: the message queued
+        // is not one of its own.
+        expect(box()).toHaveValue('');
         expect(queued()).toBeNull();
+        // Back to its conversation, it waits there still, to be sent again.
+        fireEvent.click(screen.getByRole('button', {name: 'Untitled conversation'}));
+        await waitFor(() => expect(screen.getByRole('heading', {name: 'Untitled conversation'})).toBeInTheDocument());
+        await waitFor(() => expect(within(queued()).getByRole('button', {name: 'Send again'})).toBeEnabled());
+        expect(queued()).toHaveTextContent('Second');
+        expect(mocks.client.run).toHaveBeenCalledTimes(1);
     });
 
     test('sends the queued message again when the user asks it, after a stop', async () => {

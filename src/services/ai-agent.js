@@ -46,6 +46,7 @@ const RUN_HTTP_CODE_MESSAGES = {
     confirmation_not_pending: 'This action no longer waits for a decision.',
     confirmation_expired: 'The confirmation request expired. The action was not run.',
     invalid_edited_arguments: 'The agent refused the edited arguments. Check the form; the action still waits.',
+    too_many_user_requests: 'Your other conversations already run as many turns as the agent allows: wait for one to end, then try again.',
 };
 // An agent from before AG-UI answers 404 for the runs, without the code of a
 // conversation not found.

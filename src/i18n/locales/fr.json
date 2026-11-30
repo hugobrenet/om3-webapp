@@ -4076,6 +4076,8 @@
       "noMatch": "Aucune conversation ne correspond.",
       "untitled": "Conversation sans titre",
       "delete": "Supprimer {{title}}",
+      "running": "Tour en cours",
+      "waiting": "Action en attente de votre décision",
       "groups": {
         "today": "Aujourd'hui",
         "yesterday": "Hier",
