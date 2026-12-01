@@ -1,5 +1,5 @@
 import React from "react";
-import {STORE_RULES, storeSource} from "../app/store-config";
+import {STORE_RULES, storeRef, storeSource} from "../app/store-config";
 import {SectionWizard} from "./SectionWizard";
 
 /**
@@ -9,7 +9,7 @@ import {SectionWizard} from "./SectionWizard";
  */
 export function StoreWizard({stores, nodes, edit, onClose, onSaved}) {
     const taken = stores
-        .map((s) => (s.ref !== undefined ? storeSource(s.ref) : {kind: "cluster", name: s.name}))
+        .map((s) => (storeRef(s) !== undefined ? storeSource(storeRef(s)) : {kind: "cluster", name: s.name}))
         .filter((s) => s.kind === "cluster")
         .map((s) => ({name: s.name}));
     return (
