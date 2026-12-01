@@ -43,17 +43,17 @@ vi.mock('../StoreWizard', () => ({
 const GiB = 2 ** 30;
 const STORES = [
     {
-        ref: 'tar1', type: 'tar', url: '/var/tmp/om-store-tar1', share: ['*'],
+        store: 'tar1', type: 'tar', url: '/var/tmp/om-store-tar1', share: ['*'],
         stats: {runs: 6, incomplete: 1, protected: 0, objects: 3, logical_bytes: 0, last_created_at: '2026-10-20T16:47:42Z', updated_at: '2026-10-23T19:50:16Z', clusters: []},
         // A store of each node's own: the least free a node has.
         node_stats: {n1: {free_bytes: 12 * GiB}, n2: {free_bytes: 10 * GiB}},
     },
     {
-        ref: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://backup@n1:2222/data', share: ['tbk', 'test'],
+        store: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://backup@n1:2222/data', share: ['tbk', 'test'],
         stats: {runs: 11, incomplete: 0, protected: 0, objects: 6, logical_bytes: 0, free_bytes: 13 * GiB, check_error: 'connection refused', updated_at: '2026-10-23T19:50:16Z', clusters: []},
     },
     // Its figures not computed yet.
-    {ref: 'tar0', type: 'tar', url: '/srv/tar0', share: ['*']},
+    {store: 'tar0', type: 'tar', url: '/srv/tar0', share: ['*']},
 ];
 
 describe('Stores', () => {
@@ -111,7 +111,7 @@ describe('Stores', () => {
         fireEvent.click(plus);
         const wizard = await screen.findByRole('dialog', {name: 'New store'});
         expect(wizard).toHaveAttribute('data-nodes', 'n1 n2');
-        items = [...STORES, {ref: 'tar3', type: 'tar', url: '/srv', share: ['*']}];
+        items = [...STORES, {store: 'tar3', type: 'tar', url: '/srv', share: ['*']}];
         fireEvent.click(within(wizard).getByRole('button', {name: 'save tar3'}));
         await waitFor(() => expect(screen.getByTestId('store-panel')).toHaveTextContent('tar3'));
         expect(screen.getByRole('list', {name: 'Stores'}).querySelector('[data-store=tar3]')).not.toBeNull();
@@ -123,11 +123,11 @@ describe('Stores', () => {
         fireEvent.click(within(list.querySelector('[data-store=tar1]')).getByRole('button', {name: 'Open the store tar1'}));
         const runs = () => list.querySelector('[data-store=tar1] [data-figure=runs]');
         expect(runs()).toHaveTextContent('6snapshots');
-        items = STORES.map((s) => (s.ref === 'tar1' ? {...s, stats: {...s.stats, runs: 7}} : s));
+        items = STORES.map((s) => (s.store === 'tar1' ? {...s, stats: {...s.stats, runs: 7}} : s));
         await bump((c) => { c.poll[30_000] = 1; });
         await waitFor(() => expect(runs()).toHaveTextContent('7snapshots'));
         expect(screen.queryByText('Reading the stores')).toBeNull();
-        items = STORES.filter((s) => s.ref !== 'tar0');
+        items = STORES.filter((s) => s.store !== 'tar0');
         await bump((c) => { c.cluster += 1; });
         await waitFor(() => expect(list.querySelector('[data-store=tar0]')).toBeNull());
         expect(screen.getByTestId('store-panel')).toHaveTextContent('tar1');

@@ -4,7 +4,7 @@ import {URL_STORE, URL_STORE_OBJECT, URL_STORE_SNAPSHOT} from "../config/apiPath
 import {getResponseErrorMessage} from "../services/api.jsx";
 import {trackDone, trackRefused} from "../app/action-tracker";
 import {CrossLink} from "../app/CrossLink";
-import {storeSource} from "../app/store-config";
+import {storeRef, storeSource} from "../app/store-config";
 import {formatBytes} from "../ui/lib/format";
 import {refusalReason} from "./objectActions";
 import {FilterField, matches} from "./NodePanel";
@@ -54,7 +54,7 @@ export function useStore(ref, changes = 0) {
         let live = true;
         const again = changes > 0 && shown.current;
         read(URL_STORE).then(
-            (data) => live && (shown.current = true, setError(null), setStore((data.items ?? []).find((s) => s.ref === ref) ?? null)),
+            (data) => live && (shown.current = true, setError(null), setStore((data.items ?? []).find((s) => storeRef(s) === ref) ?? null)),
             (err) => live && !again && (setError(err.message), setStore(null)),
         );
         return () => {
@@ -730,7 +730,7 @@ export function StoreSnapshots({name, path: objectPath}) {
 }
 
 /** The snapshots a store still holds, as its figures say, said before it is deleted. */
-const snapshotsInUse = async (ref) => ((await read(URL_STORE)).items ?? []).find((s) => s.ref === ref)?.stats?.runs ?? 0;
+const snapshotsInUse = async (ref) => ((await read(URL_STORE)).items ?? []).find((s) => storeRef(s) === ref)?.stats?.runs ?? 0;
 
 /**
  * The configuration of a store: one of the cluster configuration its section

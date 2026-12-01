@@ -69,8 +69,8 @@ describe('ClusterView', () => {
             if (u.startsWith('/api/store')) {
                 if (storesFail) return json({detail: 'boom'}, 500);
                 return json({items: [
-                    {ref: 'tar1', type: 'tar', url: '/srv', share: ['*'], stats: {runs: 6, last_created_at: '2026-10-20T10:00:00Z'}},
-                    {ref: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://x', share: ['test'], stats: {runs: 11, check_error: 'refused'}},
+                    {store: 'tar1', type: 'tar', url: '/srv', share: ['*'], stats: {runs: 6, last_created_at: '2026-10-20T10:00:00Z'}},
+                    {store: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://x', share: ['test'], stats: {runs: 11, check_error: 'refused'}},
                 ]});
             }
             if (u === '/api/relay/status') return json({items: relaySlots});

@@ -16,6 +16,15 @@ export const STORE_RULES: SectionRules = {
  */
 export type StoreSource = { kind: "cluster"; name: string } | { kind: "sec"; sec: string; name: string };
 
+/**
+ * The reference of a store of `GET /api/store`, as the store keyword of a `sync.store`
+ * resource and the `store` parameter of the snapshot requests name it. The daemon names
+ * it `store` from om3 v3.0.0-rc73, `ref` before.
+ */
+export function storeRef(item: { store?: string; ref?: string }): string | undefined {
+  return item.store ?? item.ref;
+}
+
 export function storeSource(ref: string): StoreSource {
   const match = /^from\s+(\S+)\s+store#(\S+)$/.exec(ref.trim());
   return match ? { kind: "sec", sec: match[1], name: match[2] } : { kind: "cluster", name: ref };

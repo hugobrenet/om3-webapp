@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useState} from "react";
 import {useTranslation} from "react-i18next";
 import {URL_STORE} from "../config/apiPath.js";
 import {usePanelSearch} from "../app/panel-search";
-import {storeSource} from "../app/store-config";
+import {storeRef, storeSource} from "../app/store-config";
 import {useGrants} from "../hooks/useGrants";
 import {Alert} from "../ui/components/Alert";
 import {Button} from "../ui/components/Button";
@@ -48,7 +48,7 @@ function StoreCard({store, selected, onOpen}) {
     const bytes = useBytes();
     const stats = store.stats;
     const free = freeOf(store);
-    const source = storeSource(store.ref);
+    const source = storeSource(storeRef(store));
     const share = store.share?.includes("*") ? [t("stores.everyNamespace")] : (store.share ?? []);
     return (
         <button
@@ -149,11 +149,11 @@ export default function Stores() {
     const settle = useSettle();
     const added = async (name) => {
         setAdding(null);
-        if (await settle(refresh, (items) => items.some((s) => s.ref === name))) select(name);
+        if (await settle(refresh, (items) => items.some((s) => storeRef(s) === name))) select(name);
     };
     const deleted = async (name) => {
         select(undefined);
-        await settle(refresh, (items) => !items.some((s) => s.ref === name));
+        await settle(refresh, (items) => !items.some((s) => storeRef(s) === name));
     };
     const startAdding = async () => {
         let nodes = [];
@@ -165,7 +165,7 @@ export default function Stores() {
         setAdding({nodes});
     };
 
-    const sorted = [...(stores ?? [])].sort((a, b) => a.ref.localeCompare(b.ref));
+    const sorted = [...(stores ?? [])].sort((a, b) => storeRef(a).localeCompare(storeRef(b)));
     return (
         <div className="p-4 space-y-3">
             {error && (
@@ -178,8 +178,8 @@ export default function Stores() {
             ) : (
                 <ul aria-label={t("stores.caption")} className="grid grid-cols-[repeat(auto-fill,minmax(18rem,1fr))] gap-3">
                     {sorted.map((store) => (
-                        <li key={store.ref} data-store={store.ref} className="min-w-0">
-                            <StoreCard store={store} selected={sel === store.ref} onOpen={() => select(store.ref)}/>
+                        <li key={storeRef(store)} data-store={storeRef(store)} className="min-w-0">
+                            <StoreCard store={store} selected={sel === storeRef(store)} onOpen={() => select(storeRef(store))}/>
                         </li>
                     ))}
                     {/* A new one, root only: a light card, its wizard. A plus card adding to a card list keeps this look, out of the rule of the buttons (`Button`). */}

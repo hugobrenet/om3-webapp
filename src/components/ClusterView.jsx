@@ -11,7 +11,7 @@ import {clusterFacts} from "../app/cluster-facts";
 import {CopyButton} from "../ui/components/CopyButton";
 import {groupState, meshLinks} from "../app/heartbeat-mesh";
 import {CrossLink} from "../app/CrossLink";
-import {storeSource} from "../app/store-config";
+import {storeRef, storeSource} from "../app/store-config";
 import {kindOf, useMenuState} from "../hooks/useSidebarAlerts";
 import useEventStore from "../hooks/useEventStore.js";
 import {retainEventReception} from "../eventSourceManager";
@@ -737,9 +737,9 @@ export default function ClusterView() {
                                 {unreached > 0 && <span className="text-state-warn">{` · ${t("clusterView.stores.unreached", {count: unreached})}`}</span>}
                             </p>
                             <ul aria-label={t("nav.routes.stores")} className="space-y-0.5">
-                                {[...storeItems].sort((a, b) => a.ref.localeCompare(b.ref)).slice(0, SHOWN).map((s) => (
-                                    <li key={s.ref} className="flex items-center justify-between gap-2">
-                                        <CrossLink kind="store" id={s.ref}>{storeSource(s.ref).name}</CrossLink>
+                                {[...storeItems].sort((a, b) => storeRef(a).localeCompare(storeRef(b))).slice(0, SHOWN).map((s) => (
+                                    <li key={storeRef(s)} className="flex items-center justify-between gap-2">
+                                        <CrossLink kind="store" id={storeRef(s)}>{storeSource(storeRef(s)).name}</CrossLink>
                                         <span className={`text-data tabular-nums ${s.stats?.check_error ? "text-state-warn" : "text-ink-muted"}`}>
                                             {[t("clusterView.stores.snapshots", {count: s.stats?.runs ?? 0}),
                                                 s.stats?.last_created_at && t("clusterView.stores.latest", {age: formatAge(s.stats.last_created_at, i18n.language)})]

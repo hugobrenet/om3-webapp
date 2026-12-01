@@ -50,7 +50,7 @@ const node = (runs, objects, free, last) => ({
 });
 const STORES = [
     {
-        ref: 'tar1', type: 'tar', url: '/var/tmp/om-store-tar1', share: ['*'],
+        store: 'tar1', type: 'tar', url: '/var/tmp/om-store-tar1', share: ['*'],
         stats: {
             runs: 3, incomplete: 1, protected: 1, objects: 2, logical_bytes: 5 * GiB, first_created_at: '2026-10-19T10:00:00Z',
             last_created_at: '2026-10-21T10:00:00Z', checked_at: '2026-10-23T19:50:16Z', updated_at: '2026-10-23T19:50:16Z',
@@ -59,7 +59,7 @@ const STORES = [
         node_stats: {n1: node(2, 1, 12 * GiB, '2026-10-21T10:00:00Z'), n2: node(1, 1, 10 * GiB, '2026-10-19T10:00:00Z')},
     },
     {
-        ref: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://backup@n1:2222/data', share: ['tbk', 'test'],
+        store: 'from test/sec/stores store#tar2', type: 'tar', url: 'sftp://backup@n1:2222/data', share: ['tbk', 'test'],
         stats: {
             runs: 11, incomplete: 0, protected: 0, objects: 6, logical_bytes: 0, free_bytes: 13 * GiB, check_error: 'connection refused',
             checked_at: '2026-10-23T18:00:00Z', updated_at: '2026-10-23T19:50:16Z',
@@ -431,7 +431,7 @@ describe('the store panel', () => {
         const runs = () => snapshots.querySelector('[data-figure=runs]');
         expect(runs()).toHaveTextContent('3snapshots');
         answer((u) => {
-            if (u === '/api/store') return json({items: STORES.map((s) => (s.ref === 'tar1' ? {...s, stats: {...s.stats, runs: 4}} : s))});
+            if (u === '/api/store') return json({items: STORES.map((s) => (s.store === 'tar1' ? {...s, stats: {...s.stats, runs: 4}} : s))});
             if (u.startsWith('/api/store/object')) return json({items: [...OBJECTS, {...OBJECTS[1], object_id: 'o3', path: 'ns/svc/db'}]});
             return undefined;
         });
